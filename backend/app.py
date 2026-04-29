@@ -162,63 +162,106 @@ class SSHClient:
             'swap_percent': 0
         }
         
-        mem_info = self.execute_command('free -m')
+        mem_info = self.execute_command('cat /proc/meminfo 2>/dev/null')
         if mem_info:
-            lines = mem_info.strip().split('\n')
-            for line in lines:
+            for line in mem_info.strip().split('\n'):
                 parts = line.split()
-                if len(parts) >= 3:
-                    if parts[0] == 'Mem:':
-                        result['memory_total'] = int(parts[1]) if parts[1].isdigit() else 0
-                        result['memory_used'] = int(parts[2]) if parts[2].isdigit() else 0
-                        result['memory_free'] = int(parts[3]) if parts[3].isdigit() else 0
-                        if result['memory_total'] > 0:
-                            result['memory_percent'] = round((result['memory_used'] / result['memory_total']) * 100, 1)
-                    elif parts[0] == 'Swap:':
-                        result['swap_total'] = int(parts[1]) if parts[1].isdigit() else 0
-                        result['swap_used'] = int(parts[2]) if parts[2].isdigit() else 0
-                        if result['swap_total'] > 0:
-                            result['swap_percent'] = round((result['swap_used'] / result['swap_total']) * 100, 1)
+                if len(parts) >= 2:
+                    key = parts[0].rstrip(':')
+                    try:
+                        value_kb = int(parts[1])
+                        value_mb = value_kb // 1024
+                        if key == 'MemTotal':
+                            result['memory_total'] = value_mb
+                        elif key == 'MemFree':
+                            result['memory_free'] = value_mb
+                        elif key == 'MemAvailable':
+                            result['memory_available'] = value_mb
+                        elif key == 'SwapTotal':
+                            result['swap_total'] = value_mb
+                        elif key == 'SwapFree':
+                            result['swap_free'] = value_mb
+                    except:
+                        pass
+            
+            if result['memory_total'] > 0:
+                if 'memory_available' in result:
+                    used = result['memory_total'] - result['memory_available']
+                else:
+                    used = result['memory_total'] - result['memory_free']
+                result['memory_used'] = used
+                result['memory_percent'] = round((used / result['memory_total']) * 100, 1)
+            
+            if result['swap_total'] > 0:
+                swap_used = result['swap_total'] - result.get('swap_free', 0)
+                result['swap_used'] = swap_used
+                result['swap_percent'] = round((swap_used / result['swap_total']) * 100, 1)
+        
+        if result['memory_total'] == 0:
+            mem_info = self.execute_command('free -m 2>/dev/null')
+            if mem_info:
+                lines = mem_info.strip().split('\n')
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        if parts[0] == 'Mem:':
+                            result['memory_total'] = int(parts[1]) if parts[1].isdigit() else 0
+                            result['memory_used'] = int(parts[2]) if parts[2].isdigit() else 0
+                            result['memory_free'] = int(parts[3]) if parts[3].isdigit() else 0
+                            if result['memory_total'] > 0:
+                                result['memory_percent'] = round((result['memory_used'] / result['memory_total']) * 100, 1)
+                        elif parts[0] == 'Swap:':
+                            result['swap_total'] = int(parts[1]) if parts[1].isdigit() else 0
+                            result['swap_used'] = int(parts[2]) if parts[2].isdigit() else 0
+                            if result['swap_total'] > 0:
+                                result['swap_percent'] = round((result['swap_used'] / result['swap_total']) * 100, 1)
         
         nproc = self.execute_command('nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1')
         if nproc:
             result['cpu_cores'] = int(nproc.strip()) if nproc.strip().isdigit() else 1
         
-        cpu_usage = self.execute_command("top -bn1 | head -1 | grep -oP '\\d+\\.\\d+.*?id' | head -1")
-        if cpu_usage:
-            idle_match = re.search(r'(\d+\.\d+)\s*id', cpu_usage)
-            if idle_match:
-                idle = float(idle_match.group(1))
-                result['cpu_usage'] = round(100 - idle, 1)
-            else:
-                vmstat = self.execute_command('vmstat 1 1 2>/dev/null')
-                if vmstat:
-                    lines = vmstat.strip().split('\n')
-                    if len(lines) >= 3:
-                        parts = lines[-1].split()
-                        if len(parts) >= 15:
-                            try:
-                                idle = float(parts[-2])
-                                result['cpu_usage'] = round(100 - idle, 1)
-                            except:
-                                pass
+        load_avg = self.execute_command('cat /proc/loadavg 2>/dev/null')
+        if load_avg:
+            parts = load_avg.strip().split()
+            if len(parts) >= 3:
+                try:
+                    load_1m = float(parts[0])
+                    if result['cpu_cores'] > 0:
+                        result['cpu_usage'] = round((load_1m / result['cpu_cores']) * 100, 1)
+                        if result['cpu_usage'] > 100:
+                            result['cpu_usage'] = 100
+                except:
+                    pass
         
         if result['cpu_usage'] == 0:
-            mpstat = self.execute_command('mpstat 1 1 2>/dev/null')
-            if mpstat:
-                lines = mpstat.strip().split('\n')
-                for line in lines:
-                    if 'all' in line.lower() and 'idle' in line.lower():
-                        continue
-                    if 'all' in line.lower():
-                        parts = line.split()
-                        if len(parts) >= 9:
+            top_output = self.execute_command('top -bn1 2>/dev/null | head -20')
+            if top_output:
+                for line in top_output.strip().split('\n'):
+                    if '%Cpu' in line or 'Cpu(s)' in line:
+                        idle_match = re.search(r'(\d+\.?\d*)\s*id', line, re.IGNORECASE)
+                        if idle_match:
                             try:
-                                idle = float(parts[-1])
+                                idle = float(idle_match.group(1))
                                 result['cpu_usage'] = round(100 - idle, 1)
                                 break
                             except:
                                 pass
+        
+        if result['cpu_usage'] == 0:
+            iostat = self.execute_command('iostat 2>/dev/null | head -20')
+            if iostat:
+                for line in iostat.strip().split('\n'):
+                    if 'idle' in line.lower() and '%' in line:
+                        parts = line.split()
+                        for i, part in enumerate(parts):
+                            if '%idle' in part or 'idle' in part.lower():
+                                try:
+                                    if i > 0:
+                                        idle = float(parts[i-1] if '%' not in parts[i-1] else parts[i].replace('%idle', ''))
+                                        result['cpu_usage'] = round(100 - idle, 1)
+                                        break
+                                except:
+                                    pass
         
         return result
 
@@ -677,17 +720,47 @@ def handle_get_server_stats():
     session = ssh_sessions.get(sid)
     
     if not session or not session['client']:
-        emit('server_stats_error', {'msg': '未连接SSH'})
+        emit('server_stats', {
+            'system': None,
+            'cpu_memory': None,
+            'network': None,
+            'processes': None,
+            'disk': None,
+            'load': None
+        })
         return
     
     client = session['client']
     
-    system_info = client.get_system_info()
-    cpu_memory = client.get_cpu_memory()
-    network_info = client.get_network_info()
-    process_list = client.get_process_list()
-    disk_usage = client.get_disk_usage()
-    load_average = client.get_load_average()
+    try:
+        system_info = client.get_system_info()
+    except Exception:
+        system_info = None
+    
+    try:
+        cpu_memory = client.get_cpu_memory()
+    except Exception:
+        cpu_memory = None
+    
+    try:
+        network_info = client.get_network_info()
+    except Exception:
+        network_info = None
+    
+    try:
+        process_list = client.get_process_list()
+    except Exception:
+        process_list = None
+    
+    try:
+        disk_usage = client.get_disk_usage()
+    except Exception:
+        disk_usage = None
+    
+    try:
+        load_average = client.get_load_average()
+    except Exception:
+        load_average = None
     
     stats = {
         'system': system_info,
