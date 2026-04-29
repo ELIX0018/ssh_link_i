@@ -727,7 +727,7 @@ def handle_get_server_stats():
             'processes': None,
             'disk': None,
             'load': None
-        })
+        }, room=sid)
         return
     
     client = session['client']
@@ -771,7 +771,7 @@ def handle_get_server_stats():
         'load': load_average
     }
     
-    emit('server_stats', stats)
+    emit('server_stats', stats, room=sid)
 
 @socketio.on('disconnect')
 def handle_disconnect():
