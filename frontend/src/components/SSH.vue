@@ -418,6 +418,7 @@ export default {
         console.log('SSH connected')
         this.connecting = false
         this.connected = true
+        this.serverStats = {}
         this.$nextTick(() => {
           this.initTerminal()
           this.startStatsRefresh()
