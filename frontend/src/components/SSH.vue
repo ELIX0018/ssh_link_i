@@ -94,7 +94,7 @@
           <div class="form-group checkbox-group">
             <label>
               <input type="checkbox" v-model="saveKeyChecked" />
-              保存密钥 (需要登录账户)
+              保存密钥
             </label>
           </div>
           
@@ -122,16 +122,37 @@
         </div>
       </div>
 
-      <div v-if="connected" class="terminal-container">
-        <div class="terminal-header">
-          <span class="connection-info">
-            {{ connection.username }}@{{ connection.host }}:{{ connection.port }}
-          </span>
-          <button class="btn btn-danger small" @click="handleDisconnect">断开连接</button>
+      <div v-if="connected" class="main-content">
+        <div class="terminal-section">
+          <div class="terminal-header">
+            <span class="connection-info">
+              {{ connection.username }}@{{ connection.host }}:{{ connection.port }}
+            </span>
+            <div class="header-actions">
+              <button 
+                class="btn btn-secondary small toggle-btn" 
+                @click="toggleSidebar"
+                :title="isSidebarOpen ? '隐藏仪表栏' : '显示仪表栏'"
+              >
+                {{ isSidebarOpen ? '<<' : '>>' }}
+              </button>
+              <button class="btn btn-danger small" @click="handleDisconnect">断开连接</button>
+            </div>
+          </div>
+          <div ref="terminalWrapper" class="terminal-wrapper">
+            <div ref="terminalRef" class="terminal"></div>
+          </div>
         </div>
-        <div ref="terminalWrapper" class="terminal-wrapper">
-          <div ref="terminalRef" class="terminal"></div>
-        </div>
+        
+        <transition name="slide">
+          <div v-if="isSidebarOpen" class="dashboard-section">
+            <ServerDashboard 
+              :serverStats="serverStats" 
+              :refreshStats="refreshServerStats"
+              :refreshing="refreshingStats"
+            />
+          </div>
+        </transition>
       </div>
     </div>
   </div>
@@ -142,11 +163,15 @@ import { Terminal } from 'xterm'
 import { FitAddon } from 'xterm-addon-fit'
 import { io } from 'socket.io-client'
 import axios from 'axios'
+import ServerDashboard from './ServerDashboard.vue'
 
 const API_BASE = '/api'
 
 export default {
   name: 'SSH',
+  components: {
+    ServerDashboard
+  },
   data() {
     return {
       username: localStorage.getItem('username') || '',
@@ -155,7 +180,7 @@ export default {
       connectError: '',
       selectedKey: '',
       savedKeys: [],
-      saveKeyChecked: false,
+      saveKeyChecked: true,
       connection: {
         host: '',
         port: 22,
@@ -169,7 +194,11 @@ export default {
       socket: null,
       terminal: null,
       fitAddon: null,
-      token: localStorage.getItem('token')
+      token: localStorage.getItem('token'),
+      serverStats: null,
+      statsRefreshInterval: null,
+      isSidebarOpen: true,
+      refreshingStats: false
     }
   },
   mounted() {
@@ -182,6 +211,12 @@ export default {
   },
   methods: {
     cleanup() {
+      if (this.statsRefreshInterval) {
+        clearInterval(this.statsRefreshInterval)
+        this.statsRefreshInterval = null
+      }
+      this.serverStats = null
+      
       if (this.socket) {
         try {
           this.socket.emit('ssh_disconnect')
@@ -202,6 +237,33 @@ export default {
       }
       
       this.fitAddon = null
+    },
+    toggleSidebar() {
+      this.isSidebarOpen = !this.isSidebarOpen
+      this.$nextTick(() => {
+        this.handleResize()
+      })
+    },
+    refreshServerStats() {
+      if (this.socket && this.connected) {
+        this.refreshingStats = true
+        this.socket.emit('get_server_stats')
+      }
+    },
+    startStatsRefresh() {
+      this.refreshServerStats()
+      
+      this.statsRefreshInterval = setInterval(() => {
+        if (this.socket && this.connected) {
+          this.socket.emit('get_server_stats')
+        }
+      }, 5000)
+    },
+    stopStatsRefresh() {
+      if (this.statsRefreshInterval) {
+        clearInterval(this.statsRefreshInterval)
+        this.statsRefreshInterval = null
+      }
     },
     async loadSavedKeys() {
       if (!this.token) {
@@ -358,6 +420,7 @@ export default {
         this.connected = true
         this.$nextTick(() => {
           this.initTerminal()
+          this.startStatsRefresh()
         })
       })
       
@@ -382,6 +445,17 @@ export default {
         console.log('SSH disconnected')
         this.connected = false
         this.connecting = false
+        this.stopStatsRefresh()
+      })
+      
+      this.socket.on('server_stats', (data) => {
+        this.serverStats = data
+        this.refreshingStats = false
+      })
+      
+      this.socket.on('server_stats_error', (data) => {
+        console.error('Server stats error:', data)
+        this.refreshingStats = false
       })
     },
     initTerminal() {
@@ -443,6 +517,7 @@ export default {
     handleDisconnect() {
       this.connected = false
       this.connecting = false
+      this.stopStatsRefresh()
       
       if (this.socket) {
         try {
@@ -458,6 +533,7 @@ export default {
       }
       
       this.fitAddon = null
+      this.serverStats = null
     },
     goToKeys() {
       this.$router.push('/keys')
@@ -603,13 +679,20 @@ export default {
   margin-bottom: 20px;
 }
 
-.terminal-container {
+.main-content {
+  display: flex;
+  height: calc(100vh - 140px);
+  gap: 15px;
+}
+
+.terminal-section {
+  flex: 1;
   background: #1e1e1e;
   border-radius: 8px;
   overflow: hidden;
-  height: calc(100vh - 140px);
   display: flex;
   flex-direction: column;
+  min-width: 0;
 }
 
 .terminal-header {
@@ -619,6 +702,17 @@ export default {
   padding: 10px 15px;
   background: #2d2d2d;
   border-bottom: 1px solid #3c3c3c;
+}
+
+.header-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.toggle-btn {
+  min-width: 36px;
+  padding: 6px 10px !important;
+  font-size: 12px;
 }
 
 .connection-info {
@@ -639,5 +733,23 @@ export default {
   width: 100%;
   height: 100%;
   padding: 10px;
+}
+
+.dashboard-section {
+  width: 360px;
+  flex-shrink: 0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.slide-enter-active,
+.slide-leave-active {
+  transition: width 0.3s ease, opacity 0.3s ease;
+}
+
+.slide-enter-from,
+.slide-leave-to {
+  width: 0;
+  opacity: 0;
 }
 </style>

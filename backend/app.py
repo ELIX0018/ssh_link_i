@@ -9,6 +9,7 @@ import paramiko
 import io
 import threading
 import time
+import re
 from typing import Dict, Any
 from config import Config
 from models import db, User, SSHKey
@@ -100,6 +101,309 @@ class SSHClient:
                 self.client.close()
             except:
                 pass
+
+    def execute_command(self, command):
+        if not self.client:
+            return None
+        try:
+            stdin, stdout, stderr = self.client.exec_command(command, timeout=10)
+            output = stdout.read().decode('utf-8', errors='replace')
+            error = stderr.read().decode('utf-8', errors='replace')
+            return output if output else error
+        except Exception as e:
+            return None
+
+    def get_system_info(self):
+        if not self.client:
+            return None
+        
+        info = {
+            'hostname': 'Unknown',
+            'kernel': 'Unknown',
+            'uptime': 'Unknown',
+            'os': 'Unknown'
+        }
+        
+        hostname = self.execute_command('hostname')
+        if hostname:
+            info['hostname'] = hostname.strip()
+        
+        uname = self.execute_command('uname -a')
+        if uname:
+            parts = uname.split()
+            if len(parts) >= 3:
+                info['kernel'] = parts[2]
+        
+        uptime = self.execute_command('uptime -p 2>/dev/null || uptime')
+        if uptime:
+            info['uptime'] = uptime.strip()
+        
+        os_release = self.execute_command('cat /etc/os-release 2>/dev/null || echo "Unknown"')
+        if os_release and 'PRETTY_NAME' in os_release:
+            match = re.search(r'PRETTY_NAME="([^"]+)"', os_release)
+            if match:
+                info['os'] = match.group(1)
+        
+        return info
+
+    def get_cpu_memory(self):
+        if not self.client:
+            return None
+        
+        result = {
+            'cpu_usage': 0,
+            'cpu_cores': 0,
+            'memory_total': 0,
+            'memory_used': 0,
+            'memory_free': 0,
+            'memory_percent': 0,
+            'swap_total': 0,
+            'swap_used': 0,
+            'swap_percent': 0
+        }
+        
+        mem_info = self.execute_command('free -m')
+        if mem_info:
+            lines = mem_info.strip().split('\n')
+            for line in lines:
+                parts = line.split()
+                if len(parts) >= 3:
+                    if parts[0] == 'Mem:':
+                        result['memory_total'] = int(parts[1]) if parts[1].isdigit() else 0
+                        result['memory_used'] = int(parts[2]) if parts[2].isdigit() else 0
+                        result['memory_free'] = int(parts[3]) if parts[3].isdigit() else 0
+                        if result['memory_total'] > 0:
+                            result['memory_percent'] = round((result['memory_used'] / result['memory_total']) * 100, 1)
+                    elif parts[0] == 'Swap:':
+                        result['swap_total'] = int(parts[1]) if parts[1].isdigit() else 0
+                        result['swap_used'] = int(parts[2]) if parts[2].isdigit() else 0
+                        if result['swap_total'] > 0:
+                            result['swap_percent'] = round((result['swap_used'] / result['swap_total']) * 100, 1)
+        
+        nproc = self.execute_command('nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1')
+        if nproc:
+            result['cpu_cores'] = int(nproc.strip()) if nproc.strip().isdigit() else 1
+        
+        cpu_usage = self.execute_command("top -bn1 | head -1 | grep -oP '\\d+\\.\\d+.*?id' | head -1")
+        if cpu_usage:
+            idle_match = re.search(r'(\d+\.\d+)\s*id', cpu_usage)
+            if idle_match:
+                idle = float(idle_match.group(1))
+                result['cpu_usage'] = round(100 - idle, 1)
+            else:
+                vmstat = self.execute_command('vmstat 1 1 2>/dev/null')
+                if vmstat:
+                    lines = vmstat.strip().split('\n')
+                    if len(lines) >= 3:
+                        parts = lines[-1].split()
+                        if len(parts) >= 15:
+                            try:
+                                idle = float(parts[-2])
+                                result['cpu_usage'] = round(100 - idle, 1)
+                            except:
+                                pass
+        
+        if result['cpu_usage'] == 0:
+            mpstat = self.execute_command('mpstat 1 1 2>/dev/null')
+            if mpstat:
+                lines = mpstat.strip().split('\n')
+                for line in lines:
+                    if 'all' in line.lower() and 'idle' in line.lower():
+                        continue
+                    if 'all' in line.lower():
+                        parts = line.split()
+                        if len(parts) >= 9:
+                            try:
+                                idle = float(parts[-1])
+                                result['cpu_usage'] = round(100 - idle, 1)
+                                break
+                            except:
+                                pass
+        
+        return result
+
+    def get_network_info(self):
+        if not self.client:
+            return None
+        
+        result = {
+            'interfaces': [],
+            'total_rx_bytes': 0,
+            'total_tx_bytes': 0
+        }
+        
+        ip_link = self.execute_command('ip -s link 2>/dev/null || ifconfig 2>/dev/null')
+        if ip_link:
+            if 'ip link' in ip_link or 'inet ' not in ip_link[:100]:
+                lines = ip_link.strip().split('\n')
+                current_iface = None
+                for i, line in enumerate(lines):
+                    if ':' in line and 'mtu' in line.lower() or (line.strip() and not line.startswith(' ') and ':' in line):
+                        if current_iface:
+                            result['interfaces'].append(current_iface)
+                        parts = line.strip().split(':')
+                        if len(parts) >= 2:
+                            iface_name = parts[1].strip().split()[0].strip('@')
+                            current_iface = {
+                                'name': iface_name,
+                                'rx_bytes': 0,
+                                'tx_bytes': 0,
+                                'rx_packets': 0,
+                                'tx_packets': 0
+                            }
+                    elif current_iface and ('RX:' in line or 'TX:' in line or 'RX packets' in line):
+                        numbers = re.findall(r'\d+', line)
+                        if len(numbers) >= 4:
+                            current_iface['rx_packets'] = int(numbers[0])
+                            current_iface['tx_packets'] = int(numbers[2]) if len(numbers) > 2 else 0
+                    elif current_iface and ('bytes' in line.lower() or 'RX bytes' in line):
+                        bytes_match = re.findall(r'RX\s+bytes\s+(\d+)\s+.*?TX\s+bytes\s+(\d+)', line, re.IGNORECASE)
+                        if bytes_match:
+                            current_iface['rx_bytes'] = int(bytes_match[0][0])
+                            current_iface['tx_bytes'] = int(bytes_match[0][1])
+                
+                if current_iface:
+                    result['interfaces'].append(current_iface)
+            else:
+                sections = re.split(r'(\n\w+\s)', ip_link)
+                i = 1
+                while i < len(sections):
+                    if sections[i].strip():
+                        iface_name = sections[i].strip().rstrip(':')
+                        content = sections[i+1] if i+1 < len(sections) else ''
+                        full_content = sections[i] + content
+                        
+                        rx_match = re.search(r'RX packets\s+(\d+).*?bytes\s+(\d+)', full_content, re.DOTALL)
+                        tx_match = re.search(r'TX packets\s+(\d+).*?bytes\s+(\d+)', full_content, re.DOTALL)
+                        
+                        iface = {
+                            'name': iface_name,
+                            'rx_bytes': int(rx_match.group(2)) if rx_match else 0,
+                            'tx_bytes': int(tx_match.group(2)) if tx_match else 0,
+                            'rx_packets': int(rx_match.group(1)) if rx_match else 0,
+                            'tx_packets': int(tx_match.group(1)) if tx_match else 0
+                        }
+                        result['interfaces'].append(iface)
+                    i += 2
+        
+        for iface in result['interfaces']:
+            result['total_rx_bytes'] += iface['rx_bytes']
+            result['total_tx_bytes'] += iface['tx_bytes']
+        
+        return result
+
+    def get_process_list(self):
+        if not self.client:
+            return None
+        
+        result = {
+            'processes': [],
+            'total_processes': 0
+        }
+        
+        ps_output = self.execute_command('ps aux --sort=-%mem,-%cpu 2>/dev/null | head -20')
+        if ps_output:
+            lines = ps_output.strip().split('\n')
+            for i, line in enumerate(lines):
+                if i == 0:
+                    continue
+                parts = line.split(None, 10)
+                if len(parts) >= 11:
+                    try:
+                        cpu = float(parts[2]) if parts[2] else 0.0
+                        mem = float(parts[3]) if parts[3] else 0.0
+                        process = {
+                            'user': parts[0],
+                            'pid': int(parts[1]) if parts[1].isdigit() else 0,
+                            'cpu': cpu,
+                            'memory': mem,
+                            'vsz': parts[4] if len(parts) > 4 else '',
+                            'rss': parts[5] if len(parts) > 5 else '',
+                            'tty': parts[6] if len(parts) > 6 else '',
+                            'stat': parts[7] if len(parts) > 7 else '',
+                            'start': parts[8] if len(parts) > 8 else '',
+                            'time': parts[9] if len(parts) > 9 else '',
+                            'command': parts[10] if len(parts) > 10 else ''
+                        }
+                        result['processes'].append(process)
+                    except:
+                        continue
+        
+        count = self.execute_command('ps aux | wc -l 2>/dev/null')
+        if count:
+            try:
+                result['total_processes'] = int(count.strip()) - 1
+            except:
+                result['total_processes'] = len(result['processes'])
+        
+        return result
+
+    def get_disk_usage(self):
+        if not self.client:
+            return None
+        
+        result = {
+            'disks': [],
+            'total_used': 0,
+            'total_size': 0
+        }
+        
+        df_output = self.execute_command('df -h 2>/dev/null')
+        if df_output:
+            lines = df_output.strip().split('\n')
+            for i, line in enumerate(lines):
+                if i == 0:
+                    continue
+                parts = line.split()
+                if len(parts) >= 6:
+                    disk = {
+                        'filesystem': parts[0],
+                        'size': parts[1],
+                        'used': parts[2],
+                        'available': parts[3],
+                        'use_percent': parts[4],
+                        'mounted': parts[5]
+                    }
+                    result['disks'].append(disk)
+        
+        return result
+
+    def get_load_average(self):
+        if not self.client:
+            return None
+        
+        result = {
+            'load_1m': 0.0,
+            'load_5m': 0.0,
+            'load_15m': 0.0,
+            'running_processes': 0,
+            'total_processes': 0
+        }
+        
+        uptime = self.execute_command('cat /proc/loadavg 2>/dev/null || uptime')
+        if uptime:
+            if 'load average' in uptime.lower() or '平均负载' in uptime:
+                matches = re.findall(r'(\d+\.\d+)\s*,\s*(\d+\.\d+)\s*,\s*(\d+\.\d+)', uptime)
+                if matches:
+                    result['load_1m'] = float(matches[0][0])
+                    result['load_5m'] = float(matches[0][1])
+                    result['load_15m'] = float(matches[0][2])
+            else:
+                parts = uptime.strip().split()
+                if len(parts) >= 3:
+                    try:
+                        result['load_1m'] = float(parts[0])
+                        result['load_5m'] = float(parts[1])
+                        result['load_15m'] = float(parts[2])
+                        if len(parts) >= 4:
+                            proc_parts = parts[3].split('/')
+                            if len(proc_parts) == 2:
+                                result['running_processes'] = int(proc_parts[0])
+                                result['total_processes'] = int(proc_parts[1])
+                    except:
+                        pass
+        
+        return result
 
 def create_app(config_class=Config):
     app = Flask(__name__)
@@ -298,6 +602,10 @@ def handle_ssh_connect(data):
         emit('ssh_error', {'msg': '会话不存在'})
         return
     
+    if not session.get('user_id'):
+        emit('ssh_error', {'msg': '请先登录后再建立连接'})
+        return
+    
     host = data.get('host')
     port = data.get('port', 22)
     username = data.get('username')
@@ -362,6 +670,35 @@ def handle_ssh_disconnect():
         session['client'].close()
         session['client'] = None
         emit('ssh_disconnected', {'msg': '已断开连接'})
+
+@socketio.on('get_server_stats')
+def handle_get_server_stats():
+    sid = request.sid
+    session = ssh_sessions.get(sid)
+    
+    if not session or not session['client']:
+        emit('server_stats_error', {'msg': '未连接SSH'})
+        return
+    
+    client = session['client']
+    
+    system_info = client.get_system_info()
+    cpu_memory = client.get_cpu_memory()
+    network_info = client.get_network_info()
+    process_list = client.get_process_list()
+    disk_usage = client.get_disk_usage()
+    load_average = client.get_load_average()
+    
+    stats = {
+        'system': system_info,
+        'cpu_memory': cpu_memory,
+        'network': network_info,
+        'processes': process_list,
+        'disk': disk_usage,
+        'load': load_average
+    }
+    
+    emit('server_stats', stats)
 
 @socketio.on('disconnect')
 def handle_disconnect():
