@@ -134,6 +134,7 @@
       :file="openedFile"
       :file-content="fileContent"
       :file-base64="fileBase64"
+      :file-stream-url="fileStreamUrl"
       :loading="fileLoading"
       :error="fileError"
       @close="closeFileViewer"
@@ -174,6 +175,7 @@ export default {
       showFileViewer: false,
       fileContent: null,
       fileBase64: null,
+      fileStreamUrl: null,
       fileLoading: false,
       fileError: '',
       homeDirectory: '/',
@@ -330,6 +332,7 @@ export default {
       this.showFileViewer = true
       this.fileContent = null
       this.fileBase64 = null
+      this.fileStreamUrl = null
       this.fileError = ''
       
       const ext = file.extension.toLowerCase()
@@ -341,9 +344,18 @@ export default {
       if (textExtensions.includes(ext) || (!ext && file.size < 1024 * 100)) {
         this.fileLoading = true
         this.socket.emit('read_file', { path: file.full_path })
-      } else if (imageExtensions.includes(ext) || videoExtensions.includes(ext) || audioExtensions.includes(ext)) {
+      } else if (imageExtensions.includes(ext)) {
         this.fileLoading = true
         this.socket.emit('get_file_base64', { path: file.full_path })
+      } else if (videoExtensions.includes(ext) || audioExtensions.includes(ext)) {
+        if (this.socket && this.socket.id) {
+          const apiBase = '/api'
+          const streamUrl = `${apiBase}/file-stream?sid=${encodeURIComponent(this.socket.id)}&path=${encodeURIComponent(file.full_path)}`
+          this.fileStreamUrl = streamUrl
+          this.fileLoading = false
+        } else {
+          this.fileError = '无法获取流式播放地址'
+        }
       } else {
         this.fileError = '该文件类型无法直接预览'
       }
@@ -353,6 +365,7 @@ export default {
       this.openedFile = null
       this.fileContent = null
       this.fileBase64 = null
+      this.fileStreamUrl = null
       this.fileError = ''
     },
     getFileIcon(file) {

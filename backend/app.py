@@ -1,7 +1,7 @@
 import eventlet
 eventlet.monkey_patch()
 
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, Response
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, decode_token
 from flask_socketio import SocketIO, emit, disconnect
 from flask_cors import CORS
@@ -24,6 +24,7 @@ class SSHClient:
         self.sid = sid
         self.client = None
         self.channel = None
+        self.sftp = None
         self.thread = None
         self.running = False
 
@@ -54,6 +55,10 @@ class SSHClient:
                 )
 
             self.channel = self.client.invoke_shell(term='xterm', width=120, height=40)
+            try:
+                self.sftp = self.client.open_sftp()
+            except Exception as e:
+                print(f"SFTP initialization warning: {e}")
             self.running = True
             self.thread = threading.Thread(target=self._receive_data)
             self.thread.daemon = True
@@ -91,6 +96,12 @@ class SSHClient:
 
     def close(self):
         self.running = False
+        if self.sftp:
+            try:
+                self.sftp.close()
+                self.sftp = None
+            except:
+                pass
         if self.channel:
             try:
                 self.channel.close()
@@ -581,6 +592,59 @@ class SSHClient:
             return output.strip()
         return '/'
 
+    def get_file_info(self, file_path):
+        if not self.sftp:
+            return None
+        
+        try:
+            stat = self.sftp.stat(file_path)
+            return {
+                'size': stat.st_size,
+                'mtime': stat.st_mtime,
+                'atime': stat.st_atime,
+                'uid': stat.st_uid,
+                'gid': stat.st_gid,
+                'mode': stat.st_mode
+            }
+        except Exception as e:
+            print(f"Error getting file info: {e}")
+            return None
+
+    def get_file_stream(self, file_path, offset=0, length=None):
+        if not self.sftp:
+            return None
+        
+        try:
+            remote_file = self.sftp.open(file_path, 'rb')
+            remote_file.seek(offset)
+            
+            if length:
+                data = remote_file.read(length)
+            else:
+                data = remote_file.read()
+            
+            remote_file.close()
+            return data
+        except Exception as e:
+            print(f"Error getting file stream: {e}")
+            return None
+
+    def get_file_chunk_generator(self, file_path, chunk_size=64 * 1024):
+        if not self.sftp:
+            return
+        
+        try:
+            remote_file = self.sftp.open(file_path, 'rb')
+            while True:
+                chunk = remote_file.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+            remote_file.close()
+        except Exception as e:
+            print(f"Error in file chunk generator: {e}")
+            return
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -1042,3 +1106,109 @@ def handle_disconnect():
     
     if sid in ssh_sessions:
         del ssh_sessions[sid]
+
+def get_mime_type(filename):
+    ext = filename.split('.')[-1].lower() if '.' in filename else ''
+    mime_map = {
+        'jpg': 'image/jpeg',
+        'jpeg': 'image/jpeg',
+        'png': 'image/png',
+        'gif': 'image/gif',
+        'bmp': 'image/bmp',
+        'webp': 'image/webp',
+        'svg': 'image/svg+xml',
+        'ico': 'image/x-icon',
+        'mp4': 'video/mp4',
+        'webm': 'video/webm',
+        'ogg': 'video/ogg',
+        'mov': 'video/quicktime',
+        'avi': 'video/x-msvideo',
+        'mkv': 'video/x-matroska',
+        'mp3': 'audio/mpeg',
+        'wav': 'audio/wav',
+        'flac': 'audio/flac',
+        'aac': 'audio/aac',
+        'm4a': 'audio/mp4',
+        'txt': 'text/plain',
+        'html': 'text/html',
+        'css': 'text/css',
+        'js': 'application/javascript',
+        'json': 'application/json',
+        'pdf': 'application/pdf',
+        'zip': 'application/zip',
+        'rar': 'application/x-rar-compressed',
+        '7z': 'application/x-7z-compressed'
+    }
+    return mime_map.get(ext, 'application/octet-stream')
+
+@app.route('/api/file-stream')
+@jwt_required(optional=True)
+def file_stream():
+    sid = request.args.get('sid', '')
+    file_path = request.args.get('path', '')
+    
+    if not sid or not file_path:
+        return jsonify({'error': '缺少必要参数'}), 400
+    
+    session = ssh_sessions.get(sid)
+    if not session or not session['client']:
+        return jsonify({'error': 'SSH会话不存在'}), 404
+    
+    client = session['client']
+    file_info = client.get_file_info(file_path)
+    
+    if not file_info:
+        return jsonify({'error': '文件不存在或无法访问'}), 404
+    
+    file_size = file_info['size']
+    mime_type = get_mime_type(file_path)
+    
+    range_header = request.headers.get('Range', '')
+    
+    if range_header:
+        match = re.match(r'bytes=(\d+)-(\d*)', range_header)
+        if match:
+            start = int(match.group(1))
+            end_str = match.group(2)
+            
+            if end_str:
+                end = int(end_str)
+            else:
+                end = file_size - 1
+            
+            if start > end or start >= file_size:
+                return jsonify({'error': 'Range请求无效'}), 416
+            
+            length = end - start + 1
+            data = client.get_file_stream(file_path, start, length)
+            
+            if data is None:
+                return jsonify({'error': '读取文件失败'}), 500
+            
+            response = Response(
+                data,
+                206,
+                mimetype=mime_type,
+                direct_passthrough=True
+            )
+            response.headers.add('Content-Range', f'bytes {start}-{end}/{file_size}')
+            response.headers.add('Accept-Ranges', 'bytes')
+            response.headers.add('Content-Length', str(length))
+            response.headers.add('Content-Disposition', f'inline; filename="{file_path.split("/")[-1]}"')
+            response.headers.add('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length')
+            return response
+    
+    def generate():
+        for chunk in client.get_file_chunk_generator(file_path, 64 * 1024):
+            yield chunk
+    
+    response = Response(
+        generate(),
+        mimetype=mime_type,
+        direct_passthrough=True
+    )
+    response.headers.add('Accept-Ranges', 'bytes')
+    response.headers.add('Content-Length', str(file_size))
+    response.headers.add('Content-Disposition', f'inline; filename="{file_path.split("/")[-1]}"')
+    response.headers.add('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length')
+    return response
