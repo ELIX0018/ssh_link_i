@@ -35,7 +35,12 @@
           </div>
           
           <div class="video-viewer" v-else-if="fileType === 'video'">
-            <video controls :src="videoDataUrl" class="video-player">
+            <video 
+              controls 
+              :src="videoDataUrl" 
+              class="video-player"
+              preload="metadata"
+            >
               您的浏览器不支持视频播放
             </video>
           </div>
@@ -43,7 +48,12 @@
           <div class="audio-viewer" v-else-if="fileType === 'audio'">
             <div class="audio-container">
               <span class="audio-icon">🎵</span>
-              <audio controls :src="audioDataUrl" class="audio-player">
+              <audio 
+                controls 
+                :src="audioDataUrl" 
+                class="audio-player"
+                preload="metadata"
+              >
                 您的浏览器不支持音频播放
               </audio>
             </div>
@@ -95,6 +105,10 @@ export default {
       default: null
     },
     fileBase64: {
+      type: String,
+      default: null
+    },
+    fileStreamUrl: {
       type: String,
       default: null
     },
@@ -204,10 +218,16 @@ export default {
       return `data:${this.mimeType};base64,${this.fileBase64}`
     },
     videoDataUrl() {
+      if (this.fileStreamUrl) {
+        return this.fileStreamUrl
+      }
       if (!this.fileBase64) return ''
       return `data:${this.mimeType};base64,${this.fileBase64}`
     },
     audioDataUrl() {
+      if (this.fileStreamUrl) {
+        return this.fileStreamUrl
+      }
       if (!this.fileBase64) return ''
       return `data:${this.mimeType};base64,${this.fileBase64}`
     }
