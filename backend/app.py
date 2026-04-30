@@ -448,6 +448,129 @@ class SSHClient:
         
         return result
 
+    def get_file_list(self, path='.'):
+        if not self.client:
+            return None
+        
+        try:
+            escaped_path = path.replace("'", "'\\''")
+            output = self.execute_command(f"ls -la --time-style=long-iso '{escaped_path}' 2>/dev/null")
+            
+            if not output:
+                return {'error': '无法访问该目录', 'files': [], 'path': path}
+            
+            lines = output.strip().split('\n')
+            files = []
+            
+            for line in lines:
+                if line.startswith('total'):
+                    continue
+                
+                parts = line.split(None, 8)
+                if len(parts) >= 9:
+                    permissions = parts[0]
+                    is_dir = permissions.startswith('d')
+                    is_link = permissions.startswith('l')
+                    
+                    name = parts[8]
+                    if is_link and ' -> ' in name:
+                        name = name.split(' -> ')[0]
+                    
+                    file_type = 'directory' if is_dir else ('link' if is_link else 'file')
+                    
+                    extension = ''
+                    if '.' in name and not is_dir:
+                        extension = name.split('.')[-1].lower()
+                    
+                    file_info = {
+                        'name': name,
+                        'type': file_type,
+                        'permissions': permissions,
+                        'owner': parts[2],
+                        'group': parts[3],
+                        'size': int(parts[4]) if parts[4].isdigit() else 0,
+                        'modified': f"{parts[5]} {parts[6]}",
+                        'extension': extension,
+                        'full_path': f"{path.rstrip('/')}/{name}" if path != '/' else f"/{name}"
+                    }
+                    files.append(file_info)
+            
+            return {
+                'path': path,
+                'files': files,
+                'error': None
+            }
+        except Exception as e:
+            return {'error': str(e), 'files': [], 'path': path}
+
+    def read_file_content(self, file_path):
+        if not self.client:
+            return None
+        
+        try:
+            escaped_path = file_path.replace("'", "'\\''")
+            
+            size_output = self.execute_command(f"stat -c%s '{escaped_path}' 2>/dev/null")
+            if size_output:
+                try:
+                    size = int(size_output.strip())
+                    if size > 10 * 1024 * 1024:
+                        return {'error': '文件过大，无法直接读取（超过10MB）', 'content': None}
+                except:
+                    pass
+            
+            output = self.execute_command(f"cat '{escaped_path}' 2>/dev/null")
+            
+            if output is None:
+                return {'error': '无法读取文件', 'content': None}
+            
+            return {'content': output, 'error': None}
+        except Exception as e:
+            return {'error': str(e), 'content': None}
+
+    def get_file_base64(self, file_path):
+        if not self.client:
+            return None
+        
+        try:
+            escaped_path = file_path.replace("'", "'\\''")
+            
+            size_output = self.execute_command(f"stat -c%s '{escaped_path}' 2>/dev/null")
+            if size_output:
+                try:
+                    size = int(size_output.strip())
+                    if size > 100 * 1024 * 1024:
+                        return {'error': '文件过大，无法直接读取（超过100MB）', 'content': None}
+                except:
+                    pass
+            
+            output = self.execute_command(f"base64 -w 0 '{escaped_path}' 2>/dev/null")
+            
+            if output is None:
+                return {'error': '无法读取文件', 'content': None}
+            
+            return {'content': output.strip(), 'error': None}
+        except Exception as e:
+            return {'error': str(e), 'content': None}
+
+    def get_current_directory(self):
+        if not self.client:
+            return '/'
+        
+        output = self.execute_command('pwd 2>/dev/null')
+        if output:
+            return output.strip()
+        return '/'
+
+    def get_home_directory(self):
+        if not self.client:
+            return '/'
+        
+        output = self.execute_command('echo $HOME 2>/dev/null')
+        if output:
+            return output.strip()
+        return '/'
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -772,6 +895,132 @@ def handle_get_server_stats():
     }
     
     emit('server_stats', stats, room=sid)
+
+@socketio.on('get_file_list')
+def handle_get_file_list(data):
+    sid = request.sid
+    session = ssh_sessions.get(sid)
+    
+    if not session or not session['client']:
+        emit('file_list', {
+            'path': data.get('path', '/'),
+            'files': [],
+            'error': '未连接SSH'
+        }, room=sid)
+        return
+    
+    path = data.get('path', '/')
+    
+    try:
+        client = session['client']
+        result = client.get_file_list(path)
+        emit('file_list', result, room=sid)
+    except Exception as e:
+        emit('file_list', {
+            'path': path,
+            'files': [],
+            'error': str(e)
+        }, room=sid)
+
+@socketio.on('read_file')
+def handle_read_file(data):
+    sid = request.sid
+    session = ssh_sessions.get(sid)
+    
+    if not session or not session['client']:
+        emit('file_content', {
+            'path': data.get('path', ''),
+            'content': None,
+            'error': '未连接SSH'
+        }, room=sid)
+        return
+    
+    file_path = data.get('path', '')
+    
+    if not file_path:
+        emit('file_content', {
+            'path': file_path,
+            'content': None,
+            'error': '文件路径不能为空'
+        }, room=sid)
+        return
+    
+    try:
+        client = session['client']
+        result = client.read_file_content(file_path)
+        result['path'] = file_path
+        emit('file_content', result, room=sid)
+    except Exception as e:
+        emit('file_content', {
+            'path': file_path,
+            'content': None,
+            'error': str(e)
+        }, room=sid)
+
+@socketio.on('get_file_base64')
+def handle_get_file_base64(data):
+    sid = request.sid
+    session = ssh_sessions.get(sid)
+    
+    if not session or not session['client']:
+        emit('file_base64', {
+            'path': data.get('path', ''),
+            'content': None,
+            'error': '未连接SSH'
+        }, room=sid)
+        return
+    
+    file_path = data.get('path', '')
+    
+    if not file_path:
+        emit('file_base64', {
+            'path': file_path,
+            'content': None,
+            'error': '文件路径不能为空'
+        }, room=sid)
+        return
+    
+    try:
+        client = session['client']
+        result = client.get_file_base64(file_path)
+        result['path'] = file_path
+        emit('file_base64', result, room=sid)
+    except Exception as e:
+        emit('file_base64', {
+            'path': file_path,
+            'content': None,
+            'error': str(e)
+        }, room=sid)
+
+@socketio.on('get_directory_info')
+def handle_get_directory_info():
+    sid = request.sid
+    session = ssh_sessions.get(sid)
+    
+    if not session or not session['client']:
+        emit('directory_info', {
+            'current': '/',
+            'home': '/',
+            'error': '未连接SSH'
+        }, room=sid)
+        return
+    
+    try:
+        client = session['client']
+        current = client.get_current_directory()
+        home = client.get_home_directory()
+        
+        emit('directory_info', {
+            'current': current,
+            'home': home,
+            'error': None
+        }, room=sid)
+    except Exception as e:
+        emit('directory_info', {
+            'current': '/',
+            'home': '/',
+            'error': str(e)
+        }, room=sid)
 
 @socketio.on('disconnect')
 def handle_disconnect():
