@@ -123,36 +123,68 @@
       </div>
 
       <div v-if="connected" class="main-content">
-        <div class="terminal-section">
-          <div class="terminal-header">
-            <span class="connection-info">
-              {{ connection.username }}@{{ connection.host }}:{{ connection.port }}
-            </span>
-            <div class="header-actions">
-              <button 
-                class="btn btn-secondary small toggle-btn" 
-                @click="toggleSidebar"
-                :title="isSidebarOpen ? '隐藏仪表栏' : '显示仪表栏'"
-              >
-                {{ isSidebarOpen ? '<<' : '>>' }}
-              </button>
-              <button class="btn btn-danger small" @click="handleDisconnect">断开连接</button>
+        <div class="tabs-header">
+          <div 
+            class="tab-item" 
+            :class="{ active: activeTab === 'terminal' }"
+            @click="switchTab('terminal')"
+          >
+            <span class="tab-icon">💻</span>
+            <span class="tab-name">终端</span>
+          </div>
+          <div 
+            class="tab-item" 
+            :class="{ active: activeTab === 'files' }"
+            @click="switchTab('files')"
+          >
+            <span class="tab-icon">📁</span>
+            <span class="tab-name">文件管理器</span>
+          </div>
+          <div 
+            class="tab-item" 
+            :class="{ active: activeTab === 'dashboard' }"
+            @click="switchTab('dashboard')"
+          >
+            <span class="tab-icon">📊</span>
+            <span class="tab-name">系统监控</span>
+          </div>
+          <div class="tab-spacer"></div>
+          <div class="connection-badge">
+            <span class="connection-dot"></span>
+            <span class="connection-text">{{ connection.username }}@{{ connection.host }}</span>
+          </div>
+          <button class="btn btn-danger small" @click="handleDisconnect">断开连接</button>
+        </div>
+
+        <div class="tabs-content">
+          <div v-if="activeTab === 'terminal'" class="tab-panel terminal-panel">
+            <div class="terminal-section">
+              <div class="terminal-header">
+                <span class="connection-info">
+                  {{ connection.username }}@{{ connection.host }}:{{ connection.port }}
+                </span>
+              </div>
+              <div ref="terminalWrapper" class="terminal-wrapper">
+                <div ref="terminalRef" class="terminal"></div>
+              </div>
             </div>
           </div>
-          <div ref="terminalWrapper" class="terminal-wrapper">
-            <div ref="terminalRef" class="terminal"></div>
+
+          <div v-else-if="activeTab === 'files'" class="tab-panel files-panel">
+            <FileManager 
+              :socket="socket" 
+              :connected="connected"
+            />
           </div>
-        </div>
-        
-        <transition name="slide">
-          <div v-if="isSidebarOpen" class="dashboard-section">
+
+          <div v-else-if="activeTab === 'dashboard'" class="tab-panel dashboard-panel">
             <ServerDashboard 
               :serverStats="serverStats" 
               :refreshStats="refreshServerStats"
               :refreshing="refreshingStats"
             />
           </div>
-        </transition>
+        </div>
       </div>
     </div>
   </div>
@@ -164,13 +196,15 @@ import { FitAddon } from 'xterm-addon-fit'
 import { io } from 'socket.io-client'
 import axios from 'axios'
 import ServerDashboard from './ServerDashboard.vue'
+import FileManager from './FileManager.vue'
 
 const API_BASE = '/api'
 
 export default {
   name: 'SSH',
   components: {
-    ServerDashboard
+    ServerDashboard,
+    FileManager
   },
   data() {
     return {
@@ -181,6 +215,7 @@ export default {
       selectedKey: '',
       savedKeys: [],
       saveKeyChecked: true,
+      activeTab: 'terminal',
       connection: {
         host: '',
         port: 22,
@@ -237,6 +272,14 @@ export default {
       }
       
       this.fitAddon = null
+    },
+    switchTab(tab) {
+      this.activeTab = tab
+      if (tab === 'terminal') {
+        this.$nextTick(() => {
+          this.handleResize()
+        })
+      }
     },
     toggleSidebar() {
       this.isSidebarOpen = !this.isSidebarOpen
@@ -682,14 +725,116 @@ export default {
 
 .main-content {
   display: flex;
+  flex-direction: column;
   height: calc(100vh - 140px);
-  gap: 15px;
+  gap: 0;
+  border-radius: 16px;
+  overflow: hidden;
+}
+
+.tabs-header {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  background: rgba(15, 52, 96, 0.6);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  gap: 8px;
+}
+
+.tab-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 20px;
+  border-radius: 12px;
+  cursor: pointer;
+  transition: all 0.2s ease;
+  color: rgba(255, 255, 255, 0.6);
+}
+
+.tab-item:hover {
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.tab-item.active {
+  background: linear-gradient(135deg, #e94560, #ff6b81);
+  color: #fff;
+  box-shadow: 0 4px 15px rgba(233, 69, 96, 0.3);
+}
+
+.tab-icon {
+  font-size: 18px;
+}
+
+.tab-name {
+  font-size: 14px;
+  font-weight: 500;
+}
+
+.tab-spacer {
+  flex: 1;
+}
+
+.connection-badge {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 16px;
+  background: rgba(40, 167, 69, 0.2);
+  border-radius: 20px;
+  margin-right: 8px;
+}
+
+.connection-dot {
+  width: 8px;
+  height: 8px;
+  background: #28a745;
+  border-radius: 50%;
+  animation: pulse 2s infinite;
+}
+
+@keyframes pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.5; }
+}
+
+.connection-text {
+  color: #28a745;
+  font-size: 13px;
+  font-family: monospace;
+}
+
+.tabs-content {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+.tab-panel {
+  flex: 1;
+  display: flex;
+  overflow: hidden;
+}
+
+.terminal-panel {
+  background: #1e1e1e;
+}
+
+.files-panel {
+  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+}
+
+.dashboard-panel {
+  background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
+  padding: 20px;
+  overflow-y: auto;
 }
 
 .terminal-section {
   flex: 1;
   background: #1e1e1e;
-  border-radius: 8px;
+  border-radius: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -703,17 +848,6 @@ export default {
   padding: 10px 15px;
   background: #2d2d2d;
   border-bottom: 1px solid #3c3c3c;
-}
-
-.header-actions {
-  display: flex;
-  gap: 10px;
-}
-
-.toggle-btn {
-  min-width: 36px;
-  padding: 6px 10px !important;
-  font-size: 12px;
 }
 
 .connection-info {
@@ -737,9 +871,8 @@ export default {
 }
 
 .dashboard-section {
-  width: 360px;
-  flex-shrink: 0;
-  border-radius: 8px;
+  width: 100%;
+  border-radius: 16px;
   overflow: hidden;
 }
 
@@ -752,5 +885,32 @@ export default {
 .slide-leave-to {
   width: 0;
   opacity: 0;
+}
+
+.main-content::-webkit-scrollbar,
+.tabs-content::-webkit-scrollbar,
+.dashboard-panel::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.main-content::-webkit-scrollbar-track,
+.tabs-content::-webkit-scrollbar-track,
+.dashboard-panel::-webkit-scrollbar-track {
+  background: rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+}
+
+.main-content::-webkit-scrollbar-thumb,
+.tabs-content::-webkit-scrollbar-thumb,
+.dashboard-panel::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.2);
+  border-radius: 4px;
+}
+
+.main-content::-webkit-scrollbar-thumb:hover,
+.tabs-content::-webkit-scrollbar-thumb:hover,
+.dashboard-panel::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.3);
 }
 </style>
