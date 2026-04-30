@@ -466,13 +466,23 @@ class SSHClient:
                 if line.startswith('total'):
                     continue
                 
-                parts = line.split(None, 8)
-                if len(parts) >= 9:
-                    permissions = parts[0]
-                    is_dir = permissions.startswith('d')
-                    is_link = permissions.startswith('l')
-                    
-                    name = parts[8]
+                parts = line.split()
+                if len(parts) < 7:
+                    continue
+                
+                permissions = parts[0]
+                is_dir = permissions.startswith('d')
+                is_link = permissions.startswith('l')
+                
+                if len(parts) >= 8 and re.match(r'\d{4}-\d{2}-\d{2}', parts[5]):
+                    name_start_idx = 7
+                    modified = f"{parts[5]} {parts[6]}"
+                else:
+                    name_start_idx = 8
+                    modified = f"{parts[5]} {parts[6]} {parts[7]}" if len(parts) >= 8 else ''
+                
+                if len(parts) > name_start_idx:
+                    name = ' '.join(parts[name_start_idx:])
                     if is_link and ' -> ' in name:
                         name = name.split(' -> ')[0]
                     
@@ -486,10 +496,10 @@ class SSHClient:
                         'name': name,
                         'type': file_type,
                         'permissions': permissions,
-                        'owner': parts[2],
-                        'group': parts[3],
-                        'size': int(parts[4]) if parts[4].isdigit() else 0,
-                        'modified': f"{parts[5]} {parts[6]}",
+                        'owner': parts[2] if len(parts) > 2 else '',
+                        'group': parts[3] if len(parts) > 3 else '',
+                        'size': int(parts[4]) if len(parts) > 4 and parts[4].isdigit() else 0,
+                        'modified': modified,
                         'extension': extension,
                         'full_path': f"{path.rstrip('/')}/{name}" if path != '/' else f"/{name}"
                     }
