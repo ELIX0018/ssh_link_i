@@ -1,7 +1,7 @@
 import eventlet
 eventlet.monkey_patch()
 
-from flask import Flask, request, jsonify, Response
+from flask import Flask, request, jsonify, Response, send_file
 from flask_jwt_extended import JWTManager, create_access_token, jwt_required, get_jwt_identity, decode_token
 from flask_socketio import SocketIO, emit, disconnect
 from flask_cors import CORS
@@ -10,6 +10,11 @@ import io
 import threading
 import time
 import re
+import os
+import zipfile
+import tempfile
+import shutil
+from werkzeug.utils import secure_filename
 from typing import Dict, Any
 from config import Config
 from models import db, User, SSHKey
@@ -645,6 +650,149 @@ class SSHClient:
             print(f"Error in file chunk generator: {e}")
             return
 
+    def is_directory(self, path):
+        if not self.sftp:
+            try:
+                escaped_path = path.replace("'", "'\\''")
+                output = self.execute_command(f"test -d '{escaped_path}' && echo 'is_dir' || echo 'not_dir'")
+                return output and 'is_dir' in output
+            except:
+                return False
+        
+        try:
+            import stat
+            file_stat = self.sftp.stat(path)
+            return stat.S_ISDIR(file_stat.st_mode)
+        except:
+            return False
+
+    def copy_file(self, source, target_dir):
+        try:
+            escaped_source = source.replace("'", "'\\''")
+            escaped_target = target_dir.replace("'", "'\\''")
+            
+            if self.is_directory(source):
+                output = self.execute_command(f"cp -r '{escaped_source}' '{escaped_target}'")
+            else:
+                output = self.execute_command(f"cp '{escaped_source}' '{escaped_target}'")
+            
+            return True, "复制成功"
+        except Exception as e:
+            return False, f"复制失败: {str(e)}"
+
+    def move_file(self, source, target_dir):
+        try:
+            escaped_source = source.replace("'", "'\\''")
+            escaped_target = target_dir.replace("'", "'\\''")
+            
+            output = self.execute_command(f"mv '{escaped_source}' '{escaped_target}'")
+            
+            return True, "移动成功"
+        except Exception as e:
+            return False, f"移动失败: {str(e)}"
+
+    def rename_file(self, source, new_name):
+        try:
+            import os
+            dir_name = os.path.dirname(source)
+            escaped_source = source.replace("'", "'\\''")
+            escaped_new_name = new_name.replace("'", "'\\''")
+            
+            if dir_name == '/':
+                target = f"/{escaped_new_name}"
+            else:
+                escaped_dir_name = dir_name.replace("'", "'\\''")
+                target = f"{escaped_dir_name}/{escaped_new_name}"
+            
+            output = self.execute_command(f"mv '{escaped_source}' '{target}'")
+            
+            return True, "重命名成功"
+        except Exception as e:
+            return False, f"重命名失败: {str(e)}"
+
+    def count_files_in_directory(self, path):
+        try:
+            escaped_path = path.replace("'", "'\\''")
+            output = self.execute_command(f"find '{escaped_path}' -type f | wc -l")
+            
+            if output:
+                try:
+                    count = int(output.strip())
+                    return True, count
+                except:
+                    pass
+            return False, 0
+        except Exception as e:
+            return False, 0
+
+    def download_file_to_bytes(self, file_path):
+        if not self.sftp:
+            return None
+        
+        try:
+            remote_file = self.sftp.open(file_path, 'rb')
+            data = remote_file.read()
+            remote_file.close()
+            return data
+        except Exception as e:
+            print(f"Error downloading file: {e}")
+            return None
+
+    def download_folder_to_zip(self, folder_path, zip_buffer):
+        if not self.sftp:
+            return False
+        
+        try:
+            with zipfile.ZipFile(zip_buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
+                self._add_folder_to_zip(zf, folder_path, folder_path)
+            return True
+        except Exception as e:
+            print(f"Error downloading folder: {e}")
+            return False
+
+    def _add_folder_to_zip(self, zf, remote_folder, base_folder):
+        try:
+            escaped_path = remote_folder.replace("'", "'\\''")
+            output = self.execute_command(f"ls -1 '{escaped_path}' 2>/dev/null")
+            
+            if not output:
+                return
+            
+            files = output.strip().split('\n')
+            
+            for file_name in files:
+                if not file_name:
+                    continue
+                
+                remote_path = remote_folder.rstrip('/') + '/' + file_name
+                
+                if self.is_directory(remote_path):
+                    arcname = os.path.relpath(remote_path, base_folder)
+                    zf.writestr(arcname + '/', b'')
+                    self._add_folder_to_zip(zf, remote_path, base_folder)
+                else:
+                    file_data = self.download_file_to_bytes(remote_path)
+                    if file_data:
+                        arcname = os.path.relpath(remote_path, base_folder)
+                        zf.writestr(arcname, file_data)
+        except Exception as e:
+            print(f"Error adding folder to zip: {e}")
+
+    def upload_file(self, local_file_path, remote_target_path):
+        if not self.sftp:
+            return False, "SFTP未连接"
+        
+        try:
+            import os
+            file_name = os.path.basename(local_file_path)
+            remote_path = remote_target_path.rstrip('/') + '/' + file_name
+            
+            self.sftp.put(local_file_path, remote_path)
+            
+            return True, "上传成功"
+        except Exception as e:
+            return False, f"上传失败: {str(e)}"
+
 def create_app(config_class=Config):
     app = Flask(__name__)
     app.config.from_object(config_class)
@@ -1212,3 +1360,198 @@ def file_stream():
     response.headers.add('Content-Disposition', f'inline; filename="{file_path.split("/")[-1]}"')
     response.headers.add('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Length')
     return response
+
+@app.route('/api/file-operation', methods=['POST'])
+@jwt_required(optional=True)
+def file_operation():
+    data = request.get_json()
+    
+    if not data:
+        return jsonify({'success': False, 'error': '缺少请求数据'}), 400
+    
+    sid = data.get('sid', '')
+    action = data.get('action', '')
+    source = data.get('source', '')
+    target = data.get('target', '')
+    new_name = data.get('newName', '')
+    
+    if not sid:
+        return jsonify({'success': False, 'error': '缺少会话ID'}), 400
+    
+    if not action or not source:
+        return jsonify({'success': False, 'error': '缺少必要参数'}), 400
+    
+    session = ssh_sessions.get(sid)
+    if not session or not session['client']:
+        return jsonify({'success': False, 'error': 'SSH会话不存在'}), 404
+    
+    client = session['client']
+    
+    try:
+        if action == 'copy':
+            if not target:
+                return jsonify({'success': False, 'error': '缺少目标路径'}), 400
+            success, message = client.copy_file(source, target)
+            return jsonify({'success': success, 'error': message if not success else None})
+        
+        elif action == 'cut' or action == 'move':
+            if not target:
+                return jsonify({'success': False, 'error': '缺少目标路径'}), 400
+            success, message = client.move_file(source, target)
+            return jsonify({'success': success, 'error': message if not success else None})
+        
+        elif action == 'rename':
+            if not new_name:
+                return jsonify({'success': False, 'error': '缺少新名称'}), 400
+            success, message = client.rename_file(source, new_name)
+            return jsonify({'success': success, 'error': message if not success else None})
+        
+        else:
+            return jsonify({'success': False, 'error': f'未知操作: {action}'}), 400
+            
+    except Exception as e:
+        print(f"File operation error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/count-files', methods=['POST'])
+@jwt_required(optional=True)
+def count_files():
+    data = request.get_json()
+    
+    if not data:
+        return jsonify({'success': False, 'error': '缺少请求数据'}), 400
+    
+    sid = data.get('sid', '')
+    path = data.get('path', '')
+    
+    if not sid or not path:
+        return jsonify({'success': False, 'error': '缺少必要参数'}), 400
+    
+    session = ssh_sessions.get(sid)
+    if not session or not session['client']:
+        return jsonify({'success': False, 'error': 'SSH会话不存在'}), 404
+    
+    client = session['client']
+    
+    try:
+        success, count = client.count_files_in_directory(path)
+        return jsonify({'success': success, 'count': count, 'error': None if success else '统计文件数量失败'})
+    except Exception as e:
+        print(f"Count files error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
+
+@app.route('/api/download-file')
+@jwt_required(optional=True)
+def download_file():
+    sid = request.args.get('sid', '')
+    file_path = request.args.get('path', '')
+    
+    if not sid or not file_path:
+        return jsonify({'error': '缺少必要参数'}), 400
+    
+    session = ssh_sessions.get(sid)
+    if not session or not session['client']:
+        return jsonify({'error': 'SSH会话不存在'}), 404
+    
+    client = session['client']
+    
+    try:
+        file_data = client.download_file_to_bytes(file_path)
+        
+        if file_data is None:
+            return jsonify({'error': '文件下载失败'}), 500
+        
+        file_name = os.path.basename(file_path)
+        mime_type = get_mime_type(file_path)
+        
+        return Response(
+            file_data,
+            mimetype=mime_type,
+            headers={
+                'Content-Disposition': f'attachment; filename="{file_name}"',
+                'Content-Length': str(len(file_data))
+            }
+        )
+    except Exception as e:
+        print(f"Download file error: {e}")
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/download-folder')
+@jwt_required(optional=True)
+def download_folder():
+    sid = request.args.get('sid', '')
+    folder_path = request.args.get('path', '')
+    
+    if not sid or not folder_path:
+        return jsonify({'error': '缺少必要参数'}), 400
+    
+    session = ssh_sessions.get(sid)
+    if not session or not session['client']:
+        return jsonify({'error': 'SSH会话不存在'}), 404
+    
+    client = session['client']
+    
+    try:
+        zip_buffer = io.BytesIO()
+        
+        success = client.download_folder_to_zip(folder_path, zip_buffer)
+        
+        if not success:
+            return jsonify({'error': '文件夹下载失败'}), 500
+        
+        zip_buffer.seek(0)
+        
+        folder_name = os.path.basename(folder_path.rstrip('/'))
+        if not folder_name:
+            folder_name = 'download'
+        
+        return send_file(
+            zip_buffer,
+            mimetype='application/zip',
+            as_attachment=True,
+            download_name=f'{folder_name}.zip'
+        )
+    except Exception as e:
+        print(f"Download folder error: {e}")
+        return jsonify({'error': str(e)}), 500
+
+@app.route('/api/upload-file', methods=['POST'])
+@jwt_required(optional=True)
+def upload_file():
+    try:
+        sid = request.form.get('sid', '')
+        target_path = request.form.get('targetPath', '/')
+        
+        if not sid:
+            return jsonify({'success': False, 'error': '缺少会话ID'}), 400
+        
+        if 'file' not in request.files:
+            return jsonify({'success': False, 'error': '没有上传文件'}), 400
+        
+        file = request.files['file']
+        
+        if file.filename == '':
+            return jsonify({'success': False, 'error': '没有选择文件'}), 400
+        
+        session = ssh_sessions.get(sid)
+        if not session or not session['client']:
+            return jsonify({'success': False, 'error': 'SSH会话不存在'}), 404
+        
+        client = session['client']
+        
+        temp_dir = tempfile.mkdtemp()
+        try:
+            filename = secure_filename(file.filename)
+            local_path = os.path.join(temp_dir, filename)
+            file.save(local_path)
+            
+            success, message = client.upload_file(local_path, target_path)
+            
+            return jsonify({'success': success, 'error': message if not success else None})
+        finally:
+            if os.path.exists(temp_dir):
+                shutil.rmtree(temp_dir)
+                
+    except Exception as e:
+        print(f"Upload file error: {e}")
+        return jsonify({'success': False, 'error': str(e)}), 500
