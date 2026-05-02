@@ -27,7 +27,7 @@
       </div>
       
       <div class="fm-path-bar" 
-        @drop="handlePathBarDrop" 
+        @drop.prevent="handlePathBarDrop" 
         @dragover.prevent="handleDragOver"
         @dragenter="handleDragEnter"
         @dragleave="handleDragLeave"
@@ -81,7 +81,7 @@
           <div class="sidebar-title">常用位置</div>
           <div class="sidebar-item" 
             @click="navigateToPath('/')"
-            @drop="handleSidebarDrop('/', $event)"
+            @drop.prevent="handleSidebarDrop('/', $event)"
             @dragover.prevent
             @dragenter="(e) => handleSidebarDragEnter(e, '/')"
             @dragleave="(e) => handleSidebarDragLeave(e, '/')"
@@ -92,7 +92,7 @@
           </div>
           <div class="sidebar-item" 
             @click="navigateToPath(homeDirectory)"
-            @drop="handleSidebarDrop(homeDirectory, $event)"
+            @drop.prevent="handleSidebarDrop(homeDirectory, $event)"
             @dragover.prevent
             @dragenter="(e) => handleSidebarDragEnter(e, homeDirectory)"
             @dragleave="(e) => handleSidebarDragLeave(e, homeDirectory)"
@@ -105,7 +105,7 @@
             v-for="fav in favorites" 
             :key="fav.path" 
             @click="navigateToPath(fav.path)"
-            @drop="handleSidebarDrop(fav.path, $event)"
+            @drop.prevent="handleSidebarDrop(fav.path, $event)"
             @dragover.prevent
             @dragenter="(e) => handleSidebarDragEnter(e, fav.path)"
             @dragleave="(e) => handleSidebarDragLeave(e, fav.path)"
@@ -118,7 +118,7 @@
       </div>
       
       <div class="fm-content" 
-        @drop="handleContentDrop" 
+        @drop.prevent="handleContentDrop" 
         @dragover.prevent="handleDragOver"
         @dragenter="handleDragEnter"
         @dragleave="handleDragLeave"
@@ -148,8 +148,8 @@
             @click="selectFile(file)"
             @dblclick="openFile(file)"
             @contextmenu.prevent="showContextMenu($event, file)"
-            @drop="handleFileDrop(file, $event)"
-            @dragover.prevent="handleFileDragOver(file)"
+            @drop.prevent="handleFileDrop(file, $event)"
+            @dragover.prevent="handleFileDragOver(file, $event)"
             @dragenter="(e) => handleFileDragEnter(e, file)"
             @dragleave="(e) => handleFileDragLeave(e, file)"
             draggable="true"
@@ -607,8 +607,25 @@ export default {
       return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i]
     },
     showContextMenu(event, file) {
-      this.contextMenuX = event.clientX
-      this.contextMenuY = event.clientY
+      const menuWidth = 180
+      const menuHeight = 220
+      
+      let x = event.clientX
+      let y = event.clientY
+      
+      if (x + menuWidth > window.innerWidth) {
+        x = window.innerWidth - menuWidth - 10
+      }
+      
+      if (y + menuHeight > window.innerHeight) {
+        y = window.innerHeight - menuHeight - 10
+      }
+      
+      if (x < 10) x = 10
+      if (y < 10) y = 10
+      
+      this.contextMenuX = x
+      this.contextMenuY = y
       this.contextMenuFile = file
       this.selectedFile = file
       this.showContextMenuFlag = true
